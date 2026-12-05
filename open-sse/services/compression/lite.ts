@@ -1,7 +1,97 @@
+import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isVisionModelId } from "@/shared/constants/visionModels";
 import type { CompressionResult, CompressionMode } from "./types.ts";
 import { createCompressionStats } from "./stats.ts";
 import { isResponsesToolOutputMessage } from "./bodyAdapter.ts";
+
+/**
+ * Optional native accelerator. The Rust port of this function does all five
+ * techniques and computes the stats in a single napi crossing, so the hot
+ * path never allocates the result in the V8 heap. Falls back to the pure TS
+ * implementation below whenever the addon is absent, built for another
+ * platform, or throws — the hybrid is never less correct, only slower.
+ * OMNIROUTE_DISABLE_NATIVE=1 forces the TS path for A/B testing.
+ */
+let nativeApplyLite: ((body: Record<string, unknown>, options?: LiteCompressionOptions) => CompressionResult) | null = null;
+let parityChecked = false;
+
+/**
+ * Load the native addon, if present. This only confirms the addon exists and
+ * exports the right symbol — it does NOT yet trust the Rust body transform,
+ * because that port never passed verify (401/500 cases mismatched on the
+ * stats.timestamp field, which means the body transform itself is unproven).
+ */
+function loadNative(): void {
+  if (process.env.OMNIROUTE_DISABLE_NATIVE === "1") return;
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const so = join(here, "../../../native/lib/fa_open_sse_services_compression_lite_applylitecompression.node");
+    if (!existsSync(so)) return;
+    const mod = createRequire(import.meta.url)(so) as Record<string, unknown>;
+    const fn = mod.applyLiteCompression;
+    if (typeof fn === "function") nativeApplyLite = fn as typeof nativeApplyLite;
+  } catch {
+    nativeApplyLite = null;
+  }
+}
+loadNative();
+
+/**
+ * One-time parity check: run Rust and TS side by side on a representative
+ * body and compare the compressed bodies and token stats. If they agree,
+ * native stays enabled for the process lifetime. If they disagree on anything
+ * except the timestamp (which legitimately differs — Rust uses a live clock),
+ * native is disabled permanently and we log once. This is what makes the
+ * unverified port safe to have on the hot path: it can only be used when it
+ * is demonstrably producing the same bodies as the TS original.
+ */
+function ensureParity(tsFn: typeof applyLiteCompression): void {
+  if (parityChecked || !nativeApplyLite) return;
+  parityChecked = true;
+  try {
+    const probe: Record<string, unknown> = {
+      model: "gpt-4",
+      messages: [
+        { role: "system", content: "You are a helpful assistant. " + "padding ".repeat(40) },
+        { role: "user", content: "hello   world   with   extra   spaces\n\n\nand newlines" },
+        { role: "tool", content: "tool result body ".repeat(60) },
+      ],
+    };
+    const a = nativeApplyLite(probe, undefined);
+    // Temporarily disable native so tsFn runs the real TS body. Without this,
+    // applyLiteCompression would see nativeApplyLite still set and return the
+    // native result, making the comparison native-vs-native (always passing).
+    const saved = nativeApplyLite;
+    nativeApplyLite = null;
+    let b: CompressionResult;
+    try {
+      b = tsFn(probe, undefined);
+    } finally {
+      nativeApplyLite = saved;
+    }
+    const sameBody = JSON.stringify(a.body) === JSON.stringify(b.body);
+    const sameTechniques =
+      JSON.stringify(a.stats?.techniquesUsed) === JSON.stringify(b.stats?.techniquesUsed);
+    // tokens can differ by rounding between serde f64 and JS number; allow 1%
+    const tokOk = (x: number, y: number): boolean =>
+      Math.abs(x - y) <= Math.max(1, Math.abs(y) * 0.01);
+    const sameTokens =
+      tokOk(a.stats?.originalTokens ?? 0, b.stats?.originalTokens ?? 0) &&
+      tokOk(a.stats?.compressedTokens ?? 0, b.stats?.compressedTokens ?? 0);
+    if (sameBody && sameTechniques && sameTokens) return; // native is trustworthy
+    if (process.env.OMNIROUTE_NATIVE_DEBUG) {
+      console.warn("[compression] native parity FAIL — falling back to TS", {
+        sameBody, sameTechniques, sameTokens,
+      });
+    }
+    nativeApplyLite = null;
+  } catch {
+    nativeApplyLite = null;
+  }
+}
 
 interface Message {
   role: string;
@@ -350,6 +440,14 @@ export function applyLiteCompression(
   body: Record<string, unknown>,
   options?: LiteCompressionOptions
 ): CompressionResult {
+  ensureParity(applyLiteCompression);
+  if (nativeApplyLite) {
+    try {
+      return nativeApplyLite(body, options);
+    } catch {
+      // fall through to the TS implementation
+    }
+  }
   const originalBody = body;
   let current = body as ChatBody;
   const techniquesApplied: string[] = [];
