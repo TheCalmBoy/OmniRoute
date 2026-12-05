@@ -1,0 +1,4 @@
+# Built native addons (platform-specific, rebuild with native/build.sh)
+native/lib/
+native/*/target/
+native/*/Cargo.lock
